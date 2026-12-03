@@ -7,27 +7,27 @@
   },
   "nodes": {
     "node1": {
-      "host": "10.10.10.2",
+      "host": "90.96.10.111",
       "user": "root",
       "roles": ["scheduler", "origin", "parent"],
-      "workspaceRoot": "/home/y30083740/dragonfly",
-      "rmRepo": "/home/y30083740/dragonfly/dragonfly-client-urma-rm",
-      "rcRepo": "/home/y30083740/dragonfly/dragonfly-client-urma-private",
-      "readRepo": "/home/y30083740/dragonfly/urma-cached-source",
-      "toolsRepo": "/home/y30083740/dragonfly/dragonfly-urma-tools",
-      "config": "/home/y30083740/dragonfly/config/dfdaemon-parent.yaml",
-      "schedulerConfig": "/home/y30083740/dragonfly/config/scheduler.yaml"
+      "workspaceRoot": "/home/yzd/dragonfly",
+      "rmRepo": "/home/yzd/dragonfly/dragonfly-client-urma-rm",
+      "rcRepo": "/home/yzd/dragonfly/dragonfly-client-urma-private",
+      "readRepo": "/home/yzd/dragonfly/urma-cached-source",
+      "toolsRepo": "/home/yzd/dragonfly/dragonfly-urma-tools",
+      "config": "/home/yzd/dragonfly/config/dfdaemon-parent.yaml",
+      "schedulerConfig": "/home/yzd/dragonfly/config/scheduler.yaml"
     },
     "node2": {
-      "host": "141.61.17.188",
+      "host": "90.96.10.112",
       "user": "root",
       "roles": ["child"],
-      "workspaceRoot": "/home/y30083740/dragonfly",
-      "rmRepo": "/home/y30083740/dragonfly/dragonfly-client-urma-rm",
-      "rcRepo": "/home/y30083740/dragonfly/dragonfly-client-urma-private",
-      "readRepo": "/home/y30083740/dragonfly/urma-cached-source",
-      "toolsRepo": "/home/y30083740/dragonfly/dragonfly-urma-tools",
-      "config": "/home/y30083740/dragonfly/config/dfdaemon-child.yaml"
+      "workspaceRoot": "/home/yzd/dragonfly",
+      "rmRepo": "/home/yzd/dragonfly/dragonfly-client-urma-rm",
+      "rcRepo": "/home/yzd/dragonfly/dragonfly-client-urma-private",
+      "readRepo": "/home/yzd/dragonfly/urma-cached-source",
+      "toolsRepo": "/home/yzd/dragonfly/dragonfly-urma-tools",
+      "config": "/home/yzd/dragonfly/config/dfdaemon-child.yaml"
     }
   },
   "urma": {
@@ -80,8 +80,8 @@
   },
   "origin": {
     "node": "node1",
-    "baseUrl": "http://10.10.10.2:8080",
-    "directory": "/home/y30083740/dragonfly-b7/origin",
+    "baseUrl": "http://90.96.10.111:8080",
+    "directory": "/home/yzd/dragonfly-b7/origin",
     "seedFiles": {"1g": "input-1g.bin", "64m": "input-64m.bin"}
   },
   "dragonfly": {
@@ -94,9 +94,9 @@
   },
   "singleHost": {
     "defaultNode": "node1",
-    "runRoot": "/home/y30083740/dragonfly-b7/run",
-    "storageRoot": "/home/y30083740/dragonfly-b7/storage",
-    "tmpfsStorageRoot": "/home/y30083740/dragonfly-b7/tmpfs-storage",
+    "runRoot": "/home/yzd/dragonfly-b7/run",
+    "storageRoot": "/home/yzd/dragonfly-b7/storage",
+    "tmpfsStorageRoot": "/home/yzd/dragonfly-b7/tmpfs-storage",
     "parentPorts": {"upload": 24000, "health": 24001, "metrics": 24002, "proxy": 24003, "tcp": 24005, "quic": 24006, "stats": 24007, "urma": 24008},
     "childPorts": {"upload": 24100, "health": 24101, "metrics": 24102, "proxy": 24103, "tcp": 24105, "quic": 24106, "stats": 24107, "urma": 24108}
   }
