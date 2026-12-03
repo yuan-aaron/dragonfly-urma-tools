@@ -152,6 +152,10 @@ SAFE_REMOTE_ROOTS = (
     PurePosixPath("/home/y30083740/dragonfly-b7/storage"),
     PurePosixPath("/home/y30083740/dragonfly-b7/run"),
     PurePosixPath("/home/y30083740/dragonfly-b7/tmpfs-storage"),
+    PurePosixPath("/home/yzd/dragonfly-b7/origin"),
+    PurePosixPath("/home/yzd/dragonfly-b7/storage"),
+    PurePosixPath("/home/yzd/dragonfly-b7/run"),
+    PurePosixPath("/home/yzd/dragonfly-b7/tmpfs-storage"),
 )
 
 
