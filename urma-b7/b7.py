@@ -1013,7 +1013,7 @@ unset http_proxy https_proxy HTTP_PROXY HTTPS_PROXY ALL_PROXY all_proxy
 export NO_PROXY='*' no_proxy='*'
 export LD_LIBRARY_PATH={shlex.quote(inventory['urma']['libDir'])}${{LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}}
 {profile_export}
-nohup {launch_command} >"$log" 2>&1 </dev/null &
+nohup {launch_command} {">>" if layout.get("appendLog") else ">"}"$log" 2>&1 </dev/null &
 pid=$!
 printf '%s\\n' "$pid" > "$pidfile"
 ready=0
@@ -1061,6 +1061,48 @@ trap - EXIT
             }
         )
     return result
+
+
+def configure_hot_cache_child(node, inventory, base, layout, run_id, suffix):
+    """Fresh Child disk/metadata per batch; retain Parent process and Source cache."""
+    if not re.fullmatch(r"(?:warmup|sample)-[0-9]{3}", suffix):
+        raise B7Error("invalid hot-cache batch suffix")
+    storage = safe_remote_path(PurePosixPath(base["storage"]) / suffix)
+    cache = safe_remote_path(PurePosixPath(base["cache"]) / suffix)
+    rendered = apply_yaml_overlays(read_remote_file(node, inventory, base["config"]), {
+        ("storage", "dir"): storage,
+        ("server", "cacheDir"): cache,
+    })
+    payload = base64.b64encode(rendered.encode()).decode()
+    script = f"""set -eu
+{assert_owned_script(base, run_id, 'child')}
+if [ -f {shlex.quote(base['pid'])} ]; then
+  echo "stop Child before changing hot-cache storage" >&2; exit 20
+fi
+test ! -e {shlex.quote(storage)}
+test ! -e {shlex.quote(cache)}
+mkdir -p {shlex.quote(storage)} {shlex.quote(cache)}
+printf '%s' {shlex.quote(payload)} | base64 -d > {shlex.quote(base['config'])}
+"""
+    completed = ssh_script(node, inventory, script)
+    if completed.returncode:
+        raise B7Error(f"cannot configure hot-cache Child: {completed.stderr.strip()}")
+    layout.update(storage=storage, cache=cache, output=storage + "/output.bin", appendLog=True)
+    return rendered
+
+
+def validate_hot_source_ids(parent_log, task_id, expected):
+    """Prove the same registered Sources survived between downloads."""
+    actual = set(parse_read_pool_log(filter_task_scoped_log(parent_log, {task_id}), task_id)
+                 ["parent"]["cached_source_ids"])
+    if not actual or actual != set(expected):
+        raise B7Error(f"hot Source identities changed: expected={sorted(expected)} actual={sorted(actual)}")
+    for line in parent_log.splitlines():
+        if ("anonymous source backing prepared" in line
+                or "file source collapse attempted" in line
+                or ('source_worker_operation="register"' in line)):
+            raise B7Error("Source preparation/registration occurred during a hot-cache sample")
+    return sorted(actual)
 
 
 def run_remote_dfget(
@@ -4140,6 +4182,10 @@ def load_cases(path: Path) -> dict[str, dict[str, Any]]:
         if require_cache and (registration.get("mode") != "cached" or topology != "queue"
                               or protocol != "urma" or not case.get("pieceLength")):
             raise B7Error(f"case {case['name']} cache reuse gate requires cached/urma/queue and pieceLength")
+        hot = case.get("hotSourceCache", False)
+        if type(hot) is not bool or (hot and (not require_cache or concurrency != 1
+                                              or warmups != 1)):
+            raise B7Error(f"case {case['name']} hotSourceCache requires Cached reuse, concurrency=1 and warmups=1")
         require_collapse = case.get("requireFileCollapseSuccess", False)
         if type(require_collapse) is not bool:
             raise B7Error(f"case {case['name']} requireFileCollapseSuccess must be bool")
@@ -5641,6 +5687,11 @@ def command_run(args: argparse.Namespace, inventory: dict[str, Any]) -> int:
     concurrency = case.get("concurrency", 1)
     piece_length = case.get("pieceLength")
     protocol = case.get("protocol", "urma")
+    hot_cache = case.get("hotSourceCache", False)
+    if hot_cache and (topology != "queue" or concurrency != 1 or warmups != 1
+                      or not case.get("requireCachedSourceReuse")
+                      or manifest.get("profile") != "read"):
+        raise B7Error("hotSourceCache requires READ queue, concurrency=1, warmups=1 and Cached reuse")
     piece_concurrency = topology == "piece-concurrency"
     require_native_rx_window_concurrency = bool(
         case.get("requireNativeRxWindowConcurrency", False)
@@ -5662,6 +5713,12 @@ def command_run(args: argparse.Namespace, inventory: dict[str, Any]) -> int:
         "SIGTERM only the two manifest-owned dfdaemon PIDs",
         "collect and analyze post-SIGTERM log evidence",
     ]
+    if hot_cache:
+        operations.extend([
+            "reuse one Task tag; preheat Parent once and retain its process",
+            "restart Child with fresh Storage/metadata outside each download timer",
+            "require measured Sources to match warmup; reject new preparation",
+        ])
     if piece_concurrency:
         operations.insert(
             5,
@@ -5679,7 +5736,8 @@ def command_run(args: argparse.Namespace, inventory: dict[str, Any]) -> int:
         raise B7Error("--execute requires a manifest in prepared state")
 
     parent_layout = generated["parent"]
-    child_layout = generated["child"]
+    child_layout = copy.deepcopy(generated["child"])
+    child_base_layout = copy.deepcopy(child_layout)
     parent_node = inventory["nodes"][parent_layout["node"]]
     child_node = inventory["nodes"][child_layout["node"]]
     started: list[tuple[str, dict[str, Any], dict[str, Any]]] = []
@@ -5716,7 +5774,7 @@ def command_run(args: argparse.Namespace, inventory: dict[str, Any]) -> int:
                 for worker in range(1, concurrency + 1):
                     base = f"{label}-{index:03d}"
                     suffix = base if concurrency == 1 else f"{base}-worker-{worker:03d}"
-                    tag = f"{run_id}-{suffix}"
+                    tag = f"{run_id}-hot-source" if hot_cache else f"{run_id}-{suffix}"
                     workers.append((worker, tag, suffix))
                 iteration_batches.append((group, index, label, workers))
         parent_transfers: dict[str, dict[str, Any]] = {}
@@ -5725,6 +5783,8 @@ def command_run(args: argparse.Namespace, inventory: dict[str, Any]) -> int:
         # origin -> parent -> child benchmark topology.
         for _group, _index, _label, workers in iteration_batches:
             for _worker, task_tag, suffix in workers:
+                if task_tag in parent_transfers:
+                    continue
                 parent_transfers[task_tag] = run_remote_dfget(
                     parent_node,
                     inventory,
@@ -5735,13 +5795,36 @@ def command_run(args: argparse.Namespace, inventory: dict[str, Any]) -> int:
                     suffix,
                     piece_length,
                 )
-        result["started"]["child"] = start_remote_role(
-            child_node, inventory, child_layout, "child", run_id
-        )
-        started.append(("child", child_node, child_layout))
+        if not hot_cache:
+            result["started"]["child"] = start_remote_role(
+                child_node, inventory, child_layout, "child", run_id
+            )
+            started.append(("child", child_node, child_layout))
+        hot_source_ids = None
+        result["transfer"]["sourceCacheState"] = "hot-after-warmup" if hot_cache else "new-task-per-batch"
         evidence_dir.mkdir(parents=True, exist_ok=True)
         for group, index, label, workers in iteration_batches:
             batch_suffix = f"{label}-{index:03d}"
+            if hot_cache:
+                if "child" in result["started"]:
+                    stopped = stop_remote_role(child_node, inventory, child_layout, "child", run_id)
+                    # Preserve intermediate Child evidence before the next launch.
+                    shutdown = collect_remote_evidence(child_node, inventory, child_layout)
+                    (evidence_dir / f"child.before-{batch_suffix}.log").write_text(shutdown, encoding="utf-8")
+                    result.setdefault("childRestarts", []).append(stopped)
+                rendered = configure_hot_cache_child(
+                    child_node, inventory, child_base_layout, child_layout, run_id, batch_suffix)
+                (evidence_dir / f"child.{batch_suffix}.yaml").write_text(rendered, encoding="utf-8")
+                result["started"]["child"] = start_remote_role(
+                    child_node, inventory, child_layout, "child", run_id)
+                if not any(role == "child" for role, _, _ in started):
+                    started.append(("child", child_node, child_layout))
+                result.setdefault("childBatches", []).append({
+                    "batch": batch_suffix, "storage": child_layout["storage"],
+                    "cache": child_layout["cache"],
+                    "configSha256": hashlib.sha256(rendered.encode()).hexdigest(),
+                    **result["started"]["child"],
+                })
             parent_log_first = remote_log_line_count(
                 parent_node, inventory, parent_layout
             ) + 1
@@ -5871,6 +5954,15 @@ def command_run(args: argparse.Namespace, inventory: dict[str, Any]) -> int:
                     child_transfer["sourceCacheEvidence"] = validate_cached_source_reuse(
                         case, parent_task_log, expected_task_id, int(parent_transfer["bytes"]),
                     )
+                    if hot_cache:
+                        identities = parse_read_pool_log(
+                            filter_task_scoped_log(parent_task_log, {expected_task_id}), expected_task_id
+                        )["parent"]["cached_source_ids"]
+                        if group == "warmups":
+                            hot_source_ids = identities
+                        else:
+                            child_transfer["sourceCacheEvidence"]["hotSourceIds"] = validate_hot_source_ids(
+                                parent_task_log, expected_task_id, hot_source_ids or [])
                 child_transfer["throughputMiBps"] = (
                     child_transfer["bytes"]
                     * 1_000_000_000

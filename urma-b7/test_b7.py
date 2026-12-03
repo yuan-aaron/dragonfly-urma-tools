@@ -390,6 +390,92 @@ class B7Tests(unittest.TestCase):
                 with self.assertRaisesRegex(b7.B7Error, "controlTransport|controlBytes"):
                     b7.load_cases(path)
 
+    def test_hot_source_gate_requires_same_ids_and_no_preparation(self):
+        line = ('task_id="task" source_id=ReadSourceId(ReadOwnerId { registry: 1, '
+                'sequence: 2 }) urma READ cached source fully read; releasing lease')
+        self.assertEqual(b7.validate_hot_source_ids(line, "task", ["1:2"]), ["1:2"])
+        for log, expected in ((line, ["1:3"]), ("", ["1:2"]),
+                              (line + '\nsource_worker_operation="register"', ["1:2"]),
+                              (line + '\nanonymous source backing prepared', ["1:2"])):
+            with self.subTest(log=log, expected=expected), self.assertRaises(b7.B7Error):
+                b7.validate_hot_source_ids(log, "task", expected)
+
+    def test_hot_child_uses_owned_fresh_directories_without_removing_data(self):
+        _, _, generated = b7.generated_layout(self.inventory, "dual", "hot-check", None)
+        base = generated["child"]
+        layout = dict(base)
+        response = mock.Mock(returncode=0, stderr="")
+        with mock.patch.object(b7, "read_remote_file", return_value="storage:\n  dir: old\nserver:\n  cacheDir: old\n"), \
+             mock.patch.object(b7, "ssh_script", return_value=response) as ssh:
+            rendered = b7.configure_hot_cache_child({}, self.inventory, base, layout,
+                                                    "hot-check", "sample-001")
+        self.assertEqual(layout["storage"], base["storage"] + "/sample-001")
+        self.assertEqual(layout["output"], layout["storage"] + "/output.bin")
+        self.assertTrue(layout["appendLog"])
+        self.assertIn(base["cache"] + "/sample-001", rendered)
+        script = ssh.call_args.args[2]
+        self.assertIn(".b7-owner.json", script)
+        self.assertIn("test ! -e", script)
+        self.assertNotIn("rm -rf", script)
+
+    def test_hot_queue_reuses_parent_task_and_restarts_only_child(self):
+        from contextlib import ExitStack
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "manifest.json"
+            b7.main(["prepare", "--profile", "read", "--mode", "dual", "--run-id", "hot-check",
+                     "--case", "read-hot-cached-region256-anonymous-workers2-sendrecv-piece32-cc16",
+                     "--output", str(path)])
+            manifest = json.loads(path.read_text())
+            manifest["state"] = "prepared"
+            manifest["remote"] = {"origin": {"sha256": "same"}}
+            path.write_text(json.dumps(manifest))
+            calls = []
+            def transfer(node, inventory, layout, url, disable, tag, suffix, piece=None):
+                calls.append((disable, tag, suffix, layout["storage"]))
+                return dict(bytes=1 << 30, sha256="same", elapsedNs=1_000_000,
+                            startedAtUnixNs=1_000_000_000, finishedAtUnixNs=1_001_000_000,
+                            daemonLogFirstLine=11, daemonLogLastLine=20,
+                            expectedTaskId=b7.standard_task_id(url, tag, piece))
+            def configure(node, inventory, base, layout, run, suffix):
+                layout.update(storage=base["storage"] + "/" + suffix,
+                              output=base["storage"] + "/" + suffix + "/output.bin")
+                return "storage: {}\n"
+            timing = dict(taskId="task", pieceCompletions=32, startToFirstPieceNs=100_000,
+                          firstToLastPieceNs=800_000, lastPieceToDfgetEndNs=100_000,
+                          dfgetElapsedNs=1_000_000)
+            patches = {
+                "run_remote_dfget": dict(side_effect=transfer),
+                "configure_hot_cache_child": dict(side_effect=configure),
+                "start_remote_role": dict(return_value={"pid": 1}),
+                "stop_remote_role": dict(return_value={"result": "stopped"}),
+                "remote_log_line_count": dict(return_value=10),
+                "collect_remote_log_range": dict(return_value=""),
+                "collect_remote_evidence": dict(return_value=""),
+                "collect_remote_log_since": dict(return_value=""),
+                "analyze_task_timing": dict(return_value=timing),
+                "validate_cached_source_reuse": dict(side_effect=lambda *a: {}),
+                "parse_read_pool_log": dict(return_value={"parent": {"cached_source_ids": ["1:2"]}}),
+                "analyze_evidence": dict(return_value={}),
+                "analyze_shutdown_evidence": dict(return_value={}),
+            }
+            with ExitStack() as stack:
+                mocks = {name: stack.enter_context(mock.patch.object(b7, name, **kwargs))
+                         for name, kwargs in patches.items()}
+                stack.enter_context(mock.patch.object(b7, "validate_sendrecv_control", return_value={}))
+                self.assertEqual(b7.main(["run", "--manifest", str(path),
+                                          "--allow-unvalidated-urma", "--execute"]), 0)
+            self.assertEqual(len([c for c in calls if not c[0]]), 1)
+            children = [c for c in calls if c[0]]
+            self.assertEqual(len(children), 4)
+            self.assertEqual(len({c[1] for c in calls}), 1)
+            self.assertEqual(len({c[3] for c in children}), 4)
+            roles = [call.args[3] for call in mocks["start_remote_role"].call_args_list]
+            self.assertEqual(roles.count("parent"), 1)
+            self.assertEqual(roles.count("child"), 4)
+            final = json.loads(path.read_text())
+            self.assertEqual(final["state"], "passed")
+            self.assertEqual(len(final["result"]["transfer"]["samples"]), 3)
+
     def setUp(self):
         self.inventory = json.loads((TOOL_DIR / "inventory.json").read_text(encoding="utf-8"))
         # Existing executor tests exercise remote orchestration rather than the
@@ -588,29 +674,13 @@ class B7Tests(unittest.TestCase):
         self.assertIn("cpu_topology_b64", script)
         self.assertIn("lscpu -e=CPU,NODE,SOCKET,CORE,ONLINE", script)
         self.assertIn("numa_hardware_b64", script)
-        self.assertIn(
-            "df -h /tmp /home/y30083740/dragonfly-b7/run "
-            "/home/y30083740/dragonfly-b7/storage "
-            "/home/y30083740/dragonfly-b7/tmpfs-storage "
-            "/home/y30083740/dragonfly-b7/origin",
-            script,
-        )
-        self.assertEqual(
-            self.inventory["origin"]["directory"],
-            "/home/y30083740/dragonfly-b7/origin",
-        )
-        self.assertEqual(
-            self.inventory["singleHost"]["runRoot"],
-            "/home/y30083740/dragonfly-b7/run",
-        )
-        self.assertEqual(
-            self.inventory["singleHost"]["storageRoot"],
-            "/home/y30083740/dragonfly-b7/storage",
-        )
-        self.assertEqual(
-            self.inventory["singleHost"]["tmpfsStorageRoot"],
-            "/home/y30083740/dragonfly-b7/tmpfs-storage",
-        )
+        roots = [self.inventory["singleHost"][key]
+                 for key in ("runRoot", "storageRoot", "tmpfsStorageRoot")]
+        roots.append(self.inventory["origin"]["directory"])
+        self.assertIn("df -h /tmp " + " ".join(roots), script)
+        for root in roots:
+            self.assertTrue(PurePosixPath(root).is_absolute())
+            self.assertEqual(b7.safe_remote_path(PurePosixPath(root)), root)
 
     def test_dual_urma_execution_requires_archived_cross_node_probe(self):
         self.inventory["urma"]["crossNodeProbe"]["status"] = "failed-unarchived"
@@ -1251,7 +1321,7 @@ storage:
             source, self.inventory, generated["parent"], "parent", "b7-test", case
         )
         self.assertIn('hostname: "b7-test-parent"', rendered)
-        self.assertIn('socketPath: "/home/y30083740/dragonfly-b7/run/b7-test/parent/dfdaemon.sock"', rendered)
+        self.assertIn(f'socketPath: "{generated["parent"]["socket"]}"', rendered)
         self.assertIn("postListSize: 1", rendered)
         self.assertIn("pipelineDepth: 1", rendered)
         self.assertIn('transportMode: "rm"', rendered)
@@ -1392,7 +1462,7 @@ storage:
         script = execute.call_args.args[2]
         self.assertIn("prepare target already exists", script)
         self.assertIn(".b7-preparing", script)
-        self.assertIn("run_parent=/home/y30083740/dragonfly-b7/run/b7-test", script)
+        self.assertIn(f"run_parent={self.inventory['singleHost']['runRoot']}/b7-test", script)
         self.assertLess(
             script.index('mkdir -p "$run_parent"'), script.index('mkdir "$staging"')
         )
@@ -1403,7 +1473,7 @@ storage:
         self.assertIn('ss -H -lun "sport = :$port"', script)
         self.assertIn('ss -H -tan "sport = :$port"', script)
         self.assertIn("port not reusable after previous run", script)
-        self.assertIn("/home/y30083740/dragonfly-b7/run/b7-test/parent", script)
+        self.assertIn(f"{self.inventory['singleHost']['runRoot']}/b7-test/parent", script)
         self.assertEqual(result["configSha256"], "abc123")
         self.assertEqual(execute.call_args.kwargs["timeout"], 100)
 
@@ -1494,7 +1564,7 @@ storage:
         self.assertLess(script.index('> "$owner_marker"'), script.index('ln "$seed" "$target"'))
         self.assertEqual(
             result["ownerMarker"],
-            "/home/y30083740/dragonfly-b7/origin/b7-test-1g.bin.b7-owner.json",
+            f"{self.inventory['origin']['directory']}/b7-test-1g.bin.b7-owner.json",
         )
 
     def test_prepare_failure_persists_steps_and_rolls_back_in_reverse(self):
@@ -1611,11 +1681,11 @@ storage:
         self.assertIn("log_start=$(wc -l", script)
         self.assertEqual(
             result["output"],
-            "/home/y30083740/dragonfly-b7/storage/b7-test/parent/output.bin.sample-001",
+            f"{self.inventory['singleHost']['storageRoot']}/b7-test/parent/output.bin.sample-001",
         )
         self.assertEqual(
             result["transferLog"],
-            "/home/y30083740/dragonfly-b7/run/b7-test/parent/dfget.log.sample-001",
+            f"{self.inventory['singleHost']['runRoot']}/b7-test/parent/dfget.log.sample-001",
         )
         self.assertEqual(result["daemonLogFirstLine"], 11)
         self.assertEqual(result["daemonLogLastLine"], 20)
@@ -1837,7 +1907,7 @@ storage:
         self.assertIn(".b7-owner.json", script)
         self.assertIn("refusing cleanup while owned pid", script)
         self.assertIn(
-            "/home/y30083740/dragonfly-b7/storage/b7-test/child", script
+            f"{self.inventory['singleHost']['storageRoot']}/b7-test/child", script
         )
 
     def test_cleanup_accepts_legacy_layout_for_recovery(self):

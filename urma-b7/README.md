@@ -1603,3 +1603,51 @@ grep -n -m 40 -E \
   'file collapse cached writer released|file source collapse attempted' \
   results/read-cached-file-collapse-workers2-003/evidence/parent.warmup-001.log
 ```
+
+## 同一个 Task 的 Parent 热 Source Cache 测试
+
+旧 Cached case 已证明单次下载内多个 Piece 复用一个 Region Segment；但每个 batch 的 Task tag
+不同，sample 仍包含新文件的 copy/注册，不能视为跨下载热缓存。
+
+新增独立 case（原 case 保持不变）：
+
+- `read-hot-cached-region256-anonymous-workers2-sendrecv-piece32-cc16`
+- `read-hot-cached-region256-file-workers2-sendrecv-piece32-cc16`
+
+两者都使用 1 GiB 文件、32 MiB Piece、256 MiB Region、Piece 并发16、sourceWorkers=2、
+SEND/RECV 控制层。`hotSourceCache: true` 要求 queue、Cached reuse、单文件并发1、warmup1次。
+
+流程：Parent 只启动一次，只回源预热一个 Task；所有下载共用同一个 URL/tag/TaskID。
+warmup 下载把四个 Source 注册到 Parent Cache。每轮 sample 前只重启 Child，并把 storage.dir、
+server.cacheDir 指向本轮新的子目录，确保 Child 没有已完成文件/元数据；不删除历史数据。
+Parent、其文件和已注册 Source 全程保留。所有样本仍执行真实网络传输、CRC、pwrite、SHA-256。
+
+热缓存门禁：每轮仍需证明全部 Piece 都从 Cached Source 传输，sample 的 Source 身份集合必须
+与 warmup 完全一致；出现新 copy、collapse 或 worker register 日志即失败。
+缓存被淘汰或 Parent 重新注册时，不会误报热缓存成功。
+
+Child 启停和配置修改在 dfget 计时之外；新 Child 的建链、Destination 准备等仍在下载计时内。
+因此这是“Parent Source 已热、Child 从空开始”的端到端测试，不等于纯 READ 带宽探针 C。
+Child daemon 日志跨重启追加，Parent/Child batch 证据仍按行范围切分；各批次 Child YAML、
+启动PID和独立目录也会归档。新目录全部位于原 manifest 的 run/storage 资源之内，沿用原 cleanup。
+
+新环境示例（需 scheduler/origin 服务，CPU 绑定按新机器实际拓扑另加）：
+
+```bash
+python3 b7.py prepare \
+  --profile read --mode dual \
+  --run-id read-hot-anonymous-001 \
+  --case read-hot-cached-region256-anonymous-workers2-sendrecv-piece32-cc16 \
+  --execute
+
+python3 b7.py run \
+  --manifest results/read-hot-anonymous-001/manifest.json \
+  --execute
+
+python3 read_attribution_summary.py results/read-hot-anonymous-001
+```
+
+查看 manifest 的 `result.transfer.sourceCacheState`（应为 `hot-after-warmup`），以及每个
+sample 的 `child.sourceCacheEvidence.hotSourceIds`。`result.childBatches` 记录每轮 Child
+PID/Storage/cache 路径和配置 hash。对照 file 时使用第二个 case 和新的 run-id。
+设备和 EID 需先在新环境确认；本次改动没有修改现有 READ 强制 EID0 的逻辑。
